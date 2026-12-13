@@ -4,6 +4,7 @@ import ctypes
 import re
 import subprocess
 import unittest
+from collections.abc import MutableMapping
 from dataclasses import replace
 from threading import Event
 from unittest.mock import Mock, patch
@@ -21,12 +22,13 @@ from ...core import (
     RunContext,
     TokenBill,
     TokenUsage,
+    ToolUsePart,
     TranscriptPosition,
     ThinkingBlockPart,
 )
 from ...providers import Provider
 from ...tui import ConsoleRender
-from ...tui.console import _clipboard_copy_failure_message, _copy_text_to_clipboard
+from ...tui.console import _clipboard_copy_failure_message, _copy_text_to_clipboard, _render_markdown_lines
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -71,6 +73,98 @@ def _event_view(**changes) -> NodeView:
 
 
 class TestConsoleRender(unittest.TestCase):
+    def test_running_clock_advances_while_completed_child_is_reused(self) -> None:
+        child = _event_view(id=2, state=NodeState.Success, ended_at=103)
+        root = _event_view(children=(child,))
+        renderer = ConsoleRender(follow=False)
+        with patch("netflux.tui.console.time.time", return_value=104):
+            first = renderer.render_body(view=root, width=80, height=6, tick=0)
+        with patch("netflux.tui.console.time.time", return_value=105), patch.object(
+            renderer, "_build_header_line", wraps=renderer._build_header_line,
+        ) as headers:
+            second = renderer.render_body(width=80, height=6, tick=1)
+        self.assertEqual([call.args[0].id for call in headers.call_args_list], [root.id])
+        self.assertIn("⠋", first.splitlines()[0])
+        self.assertIn("4.0s", first.splitlines()[0])
+        self.assertIn("⠙", second.splitlines()[0])
+        self.assertIn("5.0s", second.splitlines()[0])
+        self.assertEqual(first.splitlines()[1], second.splitlines()[1])
+
+    def test_growing_sibling_preserves_selection_and_node_navigation(self) -> None:
+        growing = _event_view(id=2)
+        for state in (NodeState.Running, NodeState.Success):
+            with self.subTest(state=state):
+                selected = _event_view(
+                    id=3, state=state, ended_at=102 if state is NodeState.Success else None,
+                    transcript=(ModelTextPart(text="selected text"),),
+                )
+                root = _event_view(children=(growing, selected))
+                renderer = ConsoleRender(follow=False)
+                renderer.render_body(view=root, width=80, height=6, tick=0)
+                renderer.handle_click(x=79, y=3)
+                with patch.object(renderer, "_restore_selection", wraps=renderer._restore_selection) as restore:
+                    renderer.render_body(view=root, width=80, height=6, tick=1)
+                restore.assert_not_called()
+                self.assertEqual(renderer._line_infos[renderer._cursor].copy_text, "selected text")
+                for count in (2, 10):
+                    parts = tuple(ModelTextPart(text=str(i)) for i in range(count))
+                    updated = replace(
+                        root, update_seqnum=count,
+                        children=(replace(growing, transcript=parts, update_seqnum=count), selected),
+                    )
+                    renderer.render_body(view=updated, width=80, height=6, tick=1)
+                    self.assertEqual(renderer._cursor, 3 + count)
+                    self.assertEqual(renderer._cursor - renderer._scroll_offset, 5)
+                    self.assertEqual(renderer._line_infos[renderer._cursor].copy_text, "selected text")
+                renderer.go_top()
+                self.assertEqual(renderer._line_infos[renderer._cursor].key, "n:3")
+
+    def test_completed_root_reuses_layout_and_folds_only_affected_branch(self) -> None:
+        leaf = _event_view(id=4, state=NodeState.Success, ended_at=102, inputs={"arg": "x" * 120})
+        branch = replace(leaf, id=2, inputs={}, children=(leaf,))
+        sibling = replace(leaf, id=3, inputs={})
+        root = replace(branch, id=1, children=(branch, sibling))
+        renderer = ConsoleRender(follow=False)
+        renderer.render_body(view=root, width=80, height=20, tick=0)
+        row = next(i for i, info in enumerate(renderer._line_infos) if info.key == "aa:4:arg")
+        renderer.handle_click(x=79, y=row)
+        with patch.object(renderer, "_build_header_line", wraps=renderer._build_header_line) as headers:
+            renderer.render_body(width=80, height=20, tick=1)
+            headers.assert_not_called()
+            renderer.toggle_expanded()
+            renderer.render_body(width=80, height=20, tick=2)
+            self.assertNotIn(sibling.id, [call.args[0].id for call in headers.call_args_list])
+        self.assertEqual(renderer._line_infos[row + 1].copy_text, leaf.inputs["arg"])
+        wide_count = len(renderer._lines)
+        renderer.render_body(width=40, height=20, tick=2)
+        self.assertGreater(len(renderer._lines), wide_count)
+
+    def test_cached_child_gains_call_arguments_and_updates_tree_connector(self) -> None:
+        child = _event_view(id=2, state=NodeState.Success, ended_at=102, tool_use_id="call")
+        root = _event_view(children=(child,))
+        renderer = ConsoleRender(follow=False)
+        renderer.render_body(view=root, width=80, height=10, tick=0)
+        call = ToolUsePart("call", child.fn.name, {"provider": "OpenAI"})
+        linked = replace(root, update_seqnum=2, transcript=(call,), transcript_child_map={id(call): child})
+        renderer.render_body(view=linked, width=80, height=10, tick=1)
+        self.assertIn("aa:2:provider", [info.key for info in renderer._line_infos])
+        self.assertIn("fncall:1:call", renderer._line_infos[1].anchors)
+        self.assertTrue(_strip_ansi(renderer._lines[1]).startswith("└"))
+        updated = replace(linked, update_seqnum=3, transcript=(call, ModelTextPart(text="more")))
+        renderer.render_body(view=updated, width=80, height=10, tick=2)
+        self.assertTrue(_strip_ansi(renderer._lines[1]).startswith("├"))
+        self.assertTrue(_strip_ansi(renderer._lines[2]).startswith("│"))
+
+    def test_repeated_child_key_still_selects_first_match_on_unchanged_layout(self) -> None:
+        child = _event_view(id=2, tool_use_id="", state=NodeState.Success, ended_at=103)
+        call = ToolUsePart("", child.fn.name, {})
+        root = _event_view(children=(child,), transcript=(call,), transcript_child_map={id(call): child})
+        renderer = ConsoleRender(follow=False)
+        renderer.render_body(view=root, width=80, height=5, tick=0)
+        renderer.handle_click(x=79, y=2)
+        renderer.render_body(width=80, height=5, tick=1)
+        self.assertEqual(renderer.selected_tree_status().cursor_line, 2)
+
     def test_retry_headers_fit_narrow_panes_with_a_visible_ellipsis(self) -> None:
         message = "retry 漢字😀 " * 20
         child = _event_view(id=2, intermediate_events=(
@@ -172,6 +266,27 @@ class TestConsoleRender(unittest.TestCase):
                     expanded = expected.replace("▸", "▾").replace("⠋", "⠙")
                     self.assertEqual(_strip_ansi(renderer._lines[row]), expanded)
                     self.assertEqual(len(renderer._lines), line_count)
+
+    def test_jump_shortcuts_follow_visible_agents_and_exceptions_across_folds(self) -> None:
+        failed = _event_view(id=2, state=NodeState.Error, exception=ValueError("failure"), ended_at=103)
+        root = _event_view(children=(failed,), state=NodeState.Success, ended_at=104)
+        renderer = ConsoleRender(follow=False)
+        for tick, visible in enumerate((True, False, True)):
+            if tick:
+                renderer.toggle_expanded()
+            renderer.render_body(view=root, width=80, height=5, tick=tick)
+            context = renderer.right_pane_context()
+            self.assertTrue(context.can_expand_collapse)
+            self.assertEqual(context.can_jump_agents, visible)
+            self.assertEqual(context.can_jump_exceptions, visible)
+
+        # Same number of rows, but cancellation is not an exception jump target.
+        canceled = replace(failed, state=NodeState.Canceled)
+        renderer.assign_view(replace(root, children=(canceled,), update_seqnum=2))
+        renderer.render_body(width=80, height=5, tick=3)
+        context = renderer.right_pane_context()
+        self.assertTrue(context.can_jump_agents)
+        self.assertFalse(context.can_jump_exceptions)
 
     def test_exception_jumps_follow_visible_agent_errors_and_skip_cancellation(self) -> None:
         retry = RetriableException(TranscriptPosition(0), ValueError("retry"), attempt=0)
@@ -401,6 +516,27 @@ class TestConsoleRender(unittest.TestCase):
                     renderer.render_body(width=80, height=20, tick=0)
                     self.assertEqual(renderer._line_infos[renderer._cursor].key, "aa:1:query")
 
+    def test_status_token_bill_is_reused_only_for_the_same_snapshot(self) -> None:
+        root = _event_view(provider=Provider.Gemini, usage=TokenUsage(output_tokens_total=7))
+        expected = {Provider.Gemini: TokenBill(output_tokens_total=7)}
+        renderer = ConsoleRender()
+        with patch.object(
+            NodeView, "total_tree_token_bill", autospec=True, side_effect=NodeView.total_tree_token_bill,
+        ) as total:
+            renderer.render_body(view=root, width=80, height=5, tick=0)
+            bill = renderer.selected_tree_status().token_bill
+            self.assertEqual(bill, expected)
+            if isinstance(bill, MutableMapping):
+                bill.clear()
+            renderer.render_body(view=root, width=80, height=5, tick=1)
+            self.assertEqual(renderer.selected_tree_status().token_bill, expected)
+            total.assert_called_once_with(root)
+
+        updated = replace(root, usage=TokenUsage(output_tokens_total=11))
+        renderer.render_body(view=updated, width=80, height=5, tick=2)
+        updated_bill = renderer.selected_tree_status().token_bill
+        self.assertEqual(updated_bill, {Provider.Gemini: TokenBill(output_tokens_total=11)})
+
     def test_total_token_bill_uses_compact_k_suffixes(self) -> None:
         rendered = ConsoleRender._format_total_token_bill(
             {
@@ -524,6 +660,47 @@ class TestConsoleRender(unittest.TestCase):
             )
 
         run_mock.assert_not_called()
+
+    def test_root_markdown_reused_across_folds_until_text_or_width_changes(self) -> None:
+        view = _event_view(
+            state=NodeState.Success, ended_at=105, inputs={"task": "instructions"},
+            transcript=(ModelTextPart("- **first**"),),
+        )
+        renderer = ConsoleRender(follow=False)
+        with patch("netflux.tui.console._render_markdown_lines", wraps=_render_markdown_lines) as render:
+            renderer.render_body(width=80, height=10, view=view, tick=0)
+            renderer.navigate_down()
+            renderer.toggle_expanded()  # The independent task argument.
+            renderer.render_body(width=80, height=10, tick=1)
+            self.assertTrue(renderer.focus_terminal_result())
+            body = renderer.render_body(width=80, height=10, tick=2)
+            self.assertIn("• first", _strip_ansi(body))
+            self.assertEqual(render.call_count, 1)
+
+            renderer.render_body(width=60, height=10, tick=3)
+            self.assertEqual(render.call_count, 2)
+            updated = replace(view, update_seqnum=2, transcript=(ModelTextPart("- **second**"),))
+            body = renderer.render_body(width=60, height=10, view=updated, tick=4)
+            self.assertIn("• second", _strip_ansi(body))
+            self.assertEqual(render.call_count, 3)
+
+    def test_repeated_focus_result_selects_last_wrapped_line(self) -> None:
+        root = _event_view(
+            fn=_make_code_function("root"), state=NodeState.Success, ended_at=105,
+            outputs="word " * 40 + "tail",
+        )
+        renderer = ConsoleRender(follow=False)
+        renderer.render_body(view=root, width=40, height=3, tick=0)
+        for tick in (1, 2):
+            renderer.go_top()
+            renderer.render_body(width=40, height=3, tick=tick)
+            self.assertEqual(renderer.selected_tree_status().cursor_line, 1)
+            renderer.apply_action("focus_result")
+            body = renderer.render_body(width=40, height=3, tick=tick)
+            status = renderer.selected_tree_status()
+            self.assertGreater(status.total_lines, 3)
+            self.assertEqual(status.cursor_line, status.total_lines)
+            self.assertIn("tail", _strip_ansi(body).splitlines()[-1])
 
     def test_focus_terminal_result_expands_root_result_and_renders_markdown(self) -> None:
         fn = _make_code_function("root")

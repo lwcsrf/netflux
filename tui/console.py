@@ -29,7 +29,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from threading import Event
 from typing import Any, Iterator, Mapping
@@ -625,6 +625,37 @@ class NodeRange:
     is_agent: bool
 
 
+@dataclass
+class _SubtreeRows:
+    """Styled rows and subtree-relative navigation ranges, shared after layout."""
+
+    lines: list[str] = field(default_factory=list)
+    infos: list[LineInfo] = field(default_factory=list)
+    ranges: list[NodeRange] = field(default_factory=list)
+    has_live_rows: bool = False
+    has_repeated_nodes: bool = False
+
+    def append_subtree(self, child: _SubtreeRows) -> None:
+        offset = len(self.lines)
+        self.lines.extend(child.lines)
+        self.infos.extend(child.infos)
+        self.ranges.extend(
+            NodeRange(r.start + offset, r.end + offset, r.key, r.is_agent)
+            for r in child.ranges
+        )
+        self.has_live_rows |= child.has_live_rows
+        self.has_repeated_nodes |= child.has_repeated_nodes
+
+
+@dataclass
+class _CachedSubtree:
+    view: NodeView
+    # The parent supplies the connector, continuation rails and tool-call anchor.
+    placement: tuple[str, bool, Provider | None, tuple[str, ...]]
+    invocation_args: Mapping[str, Any] | None
+    rows: _SubtreeRows
+
+
 @dataclass(frozen=True)
 class _RenderedBlockLine:
     text: str
@@ -776,6 +807,7 @@ class ConsoleRender:
         self._root_id: int | None = None
         self._t0 = time.monotonic()
         self._lock = threading.Lock()
+        self._cached_root_markdown: tuple[tuple[str, int], list[_RenderedBlockLine]] | None = None
 
         # Navigation state
         self._cursor: int = 0
@@ -788,9 +820,13 @@ class ConsoleRender:
         # Collapse state: per-key overrides over per-item defaults
         self._collapse_overrides: dict[str, bool] = {}
 
-        # Cached flat-line output (rebuilt every render tick)
+        # Latest layout, with reusable completed subtrees at the current width.
+        self._subtree_cache: dict[str, _CachedSubtree] = {}
         self._lines: list[str] = []
         self._line_infos: list[LineInfo] = []
+        self._layout_dirty = True
+        self._shortcut_flags: tuple[bool, bool, bool] | None = None
+        self._token_bill: dict[Provider, TokenBill] | None = None
         self._tree_rows: int = 1
 
         # Node-scoped navigation ranges.
@@ -802,6 +838,16 @@ class ConsoleRender:
 
     def _is_collapsed(self, key: str, default: bool) -> bool:
         return self._collapse_overrides.get(key, default)
+
+    def _set_collapsed(self, key: str, collapsed: bool, *, row: int) -> None:
+        if self._collapse_overrides.get(key) == collapsed:
+            return
+        self._collapse_overrides[key] = collapsed
+        self._layout_dirty = True
+        # The last layout already identifies the owning node and all ancestors.
+        for node in self._node_ranges:
+            if node.start <= row <= node.end:
+                self._subtree_cache.pop(node.key, None)
 
     def _terminal_root_result_target_locked(self) -> _NodeOutcomeTarget | None:
         view = self._last_view
@@ -829,7 +875,10 @@ class ConsoleRender:
             # Use plain result rows for images; final assistant text still uses Markdown.
             return None
         width = max(1, self._cols - _visible_len(content_prefix))
-        return _render_markdown_lines(target.text, width=width)
+        cache_key = (target.text, width)
+        if self._cached_root_markdown is None or self._cached_root_markdown[0] != cache_key:
+            self._cached_root_markdown = (cache_key, _render_markdown_lines(target.text, width=width))
+        return self._cached_root_markdown[1]
 
     def _selected_copy_text_locked(self) -> str | _FunctionCopyText | None:
         if 0 <= self._cursor < len(self._line_infos):
@@ -858,14 +907,14 @@ class ConsoleRender:
                 return False
 
             if self._root_id is not None:
-                self._collapse_overrides[f"n:{self._root_id}"] = False
-            self._collapse_overrides[target.key] = False
+                self._set_collapsed(f"n:{self._root_id}", False, row=0)
+            self._set_collapsed(target.key, False, row=0)
             if self._last_view is not None:
                 for event in self._last_view.intermediate_events:
                     position = event.position
                     source_key = f"tp:{self._last_view.id}:{position.part_index}:model"
                     if source_key == target.key and position.text_offset:
-                        self._collapse_overrides[f"{source_key}:{position.text_offset}"] = False
+                        self._set_collapsed(f"{source_key}:{position.text_offset}", False, row=0)
             self._follow_mode = False
             self._selected_key = None
             self._selected_anchor = target.key
@@ -889,7 +938,9 @@ class ConsoleRender:
             self._selected_key = info.key
             self._selected_anchor = info.key or (info.anchors[0] if info.anchors else None)
             self._selected_anchor_occurrence = 0
-            if self._selected_anchor is not None:
+            # Keyed rows resolve to the first match. Only wrapped/detail rows
+            # need their occurrence within a shared anchor.
+            if info.key is None and self._selected_anchor is not None:
                 for idx in range(self._cursor + 1):
                     candidate = self._line_infos[idx]
                     if (
@@ -933,7 +984,7 @@ class ConsoleRender:
         if not info.expandable or info.key is None:
             return False
         current = self._is_collapsed(info.key, info.default_collapsed)
-        self._collapse_overrides[info.key] = not current
+        self._set_collapsed(info.key, not current, row=line_idx)
         self._remember_selection()
         return True
 
@@ -958,7 +1009,7 @@ class ConsoleRender:
                     or (not anchors and node is None)
                 )
             ):
-                self._collapse_overrides[parent_info.key] = True
+                self._set_collapsed(parent_info.key, True, row=i)
                 self._set_cursor(i, disable_follow=True)
                 return
 
@@ -1113,6 +1164,8 @@ class ConsoleRender:
         with self._lock:
             if self._last_view is None:
                 return
+            self._subtree_cache.clear()
+            self._layout_dirty = True
             for key in self._iter_node_keys(self._last_view):
                 self._collapse_overrides[key] = False
 
@@ -1120,6 +1173,8 @@ class ConsoleRender:
         with self._lock:
             if self._last_view is None:
                 return
+            self._subtree_cache.clear()
+            self._layout_dirty = True
             for key in self._iter_node_keys(self._last_view):
                 self._collapse_overrides[key] = True
             self._set_cursor(0, disable_follow=True)
@@ -1129,7 +1184,7 @@ class ConsoleRender:
             rng = self._find_node_range(self._cursor, min_size=1, agent_only=True)
             if rng is None:
                 return
-            self._collapse_overrides[rng.key] = True
+            self._set_collapsed(rng.key, True, row=rng.start)
             self._set_cursor(rng.start, disable_follow=True)
 
     def reset_for_browse(self) -> None:
@@ -1140,8 +1195,13 @@ class ConsoleRender:
     # ── Render state update and frame building ────────────────────────────
 
     def _adopt_root_view_locked(self, view: NodeView) -> None:
+        if view is not self._last_view:
+            self._layout_dirty = True
+            self._token_bill = None
         if self._root_id is not None and view.id != self._root_id:
             self._collapse_overrides.clear()
+            self._subtree_cache.clear()
+            self._cached_root_markdown = None
             self._cursor = 0
             self._scroll_offset = 0
             self._selected_key = None
@@ -1150,6 +1210,7 @@ class ConsoleRender:
             self._follow_mode = True
             self._lines = []
             self._line_infos = []
+            self._shortcut_flags = None
             self._node_ranges = []
         self._root_id = view.id
         self._last_view = view
@@ -1207,7 +1268,9 @@ class ConsoleRender:
         can_cancel = False
         cancel_pending = False
         if self._last_view is not None:
-            token_bill = self._last_view.total_tree_token_bill()
+            if self._token_bill is None:
+                self._token_bill = self._last_view.total_tree_token_bill()
+            token_bill = self._token_bill.copy()
             state = self._last_view.state
             can_cancel = (
                 self._cancel_event is not None
@@ -1230,8 +1293,13 @@ class ConsoleRender:
 
     def _right_pane_context_locked(self) -> RightPaneInteractionContext:
         has_lines = bool(self._lines)
-        can_expand = any(info.expandable for info in self._line_infos)
-        can_jump = sum(1 for info in self._line_infos if info.is_agent_header) > 1
+        if self._shortcut_flags is None:
+            self._shortcut_flags = (
+                any(info.expandable for info in self._line_infos),
+                sum(1 for info in self._line_infos if info.is_agent_header) > 1,
+                any(info.is_exception_target for info in self._line_infos),
+            )
+        can_expand, can_jump, can_jump_exceptions = self._shortcut_flags
         result_target = self._terminal_root_result_target_locked()
         is_terminal = bool(
             self._last_view and self._last_view.state in _TERMINAL_STATES
@@ -1240,7 +1308,7 @@ class ConsoleRender:
             has_lines=has_lines,
             can_expand_collapse=can_expand,
             can_jump_agents=can_jump,
-            can_jump_exceptions=any(info.is_exception_target for info in self._line_infos),
+            can_jump_exceptions=can_jump_exceptions,
             follow_mode=self._follow_mode,
             is_terminal=is_terminal,
             can_copy_selected_text=self._selected_copy_text_locked() is not None,
@@ -1293,21 +1361,21 @@ class ConsoleRender:
         tick = self._tick() if tick is None else tick
         cancel_pending = bool(self._cancel_event and self._cancel_event.is_set())
 
-        self._cols = max(1, width)
+        cols = max(1, width)
+        if self._cols != cols:
+            self._cols = cols
+            self._subtree_cache.clear()
+            self._layout_dirty = True
 
-        # Build flat line list from tree
-        lines: list[str] = []
-        infos: list[LineInfo] = []
-        self._node_ranges = []
-        self._build_node(
+        tree = self._build_node(
             self._last_view,
             prefix="",
             is_last=True,
             tick=tick,
             cancel_pending=cancel_pending,
-            lines=lines,
-            infos=infos,
         )
+        lines, infos = tree.lines, tree.infos
+        self._node_ranges = tree.ranges
 
         # Cancellation footer
         root_state = self._last_view.state
@@ -1317,9 +1385,22 @@ class ConsoleRender:
             lines.append(_color("Cancelation pending ...", fg="magenta", bold=True))
             infos.append(LineInfo())
 
+        # Spinners and clocks change text in place. The cancellation footer
+        # can change the row count even without a new snapshot.
+        layout_changed = self._layout_dirty or len(infos) != len(self._line_infos)
         self._lines = lines
         self._line_infos = infos
+        if layout_changed:
+            self._shortcut_flags = None
+            self._layout_dirty = False
+        # Repeated nodes require first-match resolution, and 'r' requests the last match.
+        if layout_changed or tree.has_repeated_nodes or self._selected_anchor_occurrence == -1:
+            self._restore_selection()
 
+        return self._render_viewport(rows=height, cols=self._cols)
+
+    def _restore_selection(self) -> None:
+        lines, infos = self._lines, self._line_infos
         if self._follow_mode:
             self._cursor = max(0, len(lines) - 1)
         else:
@@ -1347,11 +1428,6 @@ class ConsoleRender:
         self._cursor = max(0, min(self._cursor, max_pos))
         self._remember_selection()
 
-        return self._render_viewport(
-            rows=height,
-            cols=self._cols,
-        )
-
     # ── Tree building (recursive) ─────────────────────────────────────────
 
     def _build_node(
@@ -1361,16 +1437,26 @@ class ConsoleRender:
         is_last: bool,
         tick: int,
         cancel_pending: bool,
-        lines: list[str],
-        infos: list[LineInfo],
         *,
         depth: int = 0,
         anchors: tuple[str, ...] = (),
         invocation_args: Mapping[str, Any] | None = None,
         parent_provider: Provider | None = None,
-    ) -> None:
-        node_start_idx = len(lines)
+    ) -> _SubtreeRows:
         key = f"n:{nv.id}"
+        placement = (prefix, is_last, parent_provider, anchors)
+        cached = self._subtree_cache.get(key)
+        if (
+            cached is not None
+            and cached.view is nv
+            and cached.placement == placement
+            and cached.invocation_args is invocation_args
+        ):
+            return cached.rows
+
+        elapsed_is_live = nv.started_at is not None and nv.ended_at is None
+        rows = _SubtreeRows(has_live_rows=nv.state not in _TERMINAL_STATES or elapsed_is_live)
+        lines, infos = rows.lines, rows.infos
         is_agent = nv.fn.is_agent()
         # Retain the existing task-input display, adding invocation controls
         # (such as provider) that exist only in the originating tool call.
@@ -1473,76 +1559,35 @@ class ConsoleRender:
             )
         )
 
-        if collapsed:
-            self._node_ranges.append(
-                NodeRange(
-                    start=node_start_idx,
-                    end=len(lines) - 1,
-                    key=key,
-                    is_agent=is_agent,
+        if not collapsed:
+            # Extend the prefix with a continuation rail for non-last siblings.
+            parent_rail = _provider_color(VERT, parent_provider) + "  "
+            child_prefix = "" if depth == 0 else prefix + (BLANK if is_last else parent_rail)
+
+            # Color only this scope's rail; ancestor rails retain their own colors.
+            # Keep trailing spaces outside ANSI spans (backoff rows replace two).
+            rail = _provider_color(VERT, nv.provider if is_agent else None)
+            detail_prefix = child_prefix + rail + "    "
+            content_prefix = child_prefix + rail + "      "
+
+            self._emit_arguments(nv, display_inputs, input_texts, detail_prefix, content_prefix, lines, infos)
+            if is_agent:
+                self._emit_agent_details(
+                    nv, outcome, child_prefix, detail_prefix, content_prefix,
+                    tick, cancel_pending, rows, depth=depth,
                 )
-            )
-            return
+            else:
+                self._emit_code_details(nv, outcome, detail_prefix, content_prefix, lines, infos)
+                for idx, child in enumerate(visible_children):
+                    rows.append_subtree(self._build_node(
+                        child, child_prefix, idx == len(visible_children) - 1,
+                        tick, cancel_pending, depth=depth + 1,
+                    ))
 
-        # ── Expanded content ─────────────────────────────────────────────
-
-        # child_prefix: what prefixes children and detail lines of this node
-        # Root (depth 0) uses "" so its children's connectors start at column 0.
-        # Non-root nodes extend the prefix with a rail (│) or blank depending on
-        # whether the node is the last sibling.
-        parent_rail = _provider_color(VERT, parent_provider) + "  "
-        child_prefix = "" if depth == 0 else prefix + (BLANK if is_last else parent_rail)
-
-        # Color only this scope's rail; ancestor rails retain their own colors.
-        # Keep trailing spaces outside ANSI spans (backoff rows replace two).
-        rail = _provider_color(VERT, nv.provider if is_agent else None)
-        detail_prefix = child_prefix + rail + "    "
-        content_prefix = child_prefix + rail + "      "
-
-        self._emit_arguments(nv, display_inputs, input_texts, detail_prefix, content_prefix, lines, infos)
-        if is_agent:
-            self._emit_agent_details(
-                nv,
-                outcome,
-                child_prefix,
-                detail_prefix,
-                content_prefix,
-                tick,
-                cancel_pending,
-                lines,
-                infos,
-                depth=depth,
-            )
-        else:
-            self._emit_code_details(
-                nv,
-                outcome,
-                detail_prefix,
-                content_prefix,
-                lines,
-                infos,
-            )
-            n_children = len(visible_children)
-            for idx, child in enumerate(visible_children):
-                self._build_node(
-                    child,
-                    child_prefix,
-                    idx == (n_children - 1),
-                    tick,
-                    cancel_pending,
-                    lines,
-                    infos,
-                    depth=depth + 1,
-                )
-
-        self._node_ranges.append(
-            NodeRange(
-                start=node_start_idx,
-                end=len(lines) - 1,
-                key=key,
-                is_agent=is_agent,
-            )
-        )
+        rows.ranges.append(NodeRange(0, len(lines) - 1, key, is_agent))
+        if not rows.has_live_rows:
+            self._subtree_cache[key] = _CachedSubtree(nv, placement, invocation_args, rows)
+        return rows
 
     # ── Header / summary helpers ──────────────────────────────────────────
 
@@ -2066,9 +2111,9 @@ class ConsoleRender:
         detail_prefix: str,
         content_prefix: str,
         tick: int,
-        lines: list[str],
-        infos: list[LineInfo],
+        rows: _SubtreeRows,
     ) -> None:
+        lines, infos = rows.lines, rows.infos
         key = f"event:{nv.id}:{event_index}"
         if isinstance(event, Continuation):
             self._emit_thinking_slot(
@@ -2130,6 +2175,7 @@ class ConsoleRender:
             backoff_text = f"backoff {min(elapsed, duration):.1f}s / {duration:.1f}s"
             if elapsed < duration:
                 status = _SPINNER_FRAMES[tick % len(_SPINNER_FRAMES)]
+                rows.has_live_rows = True
         self._emit_thinking_slot(
             key=f"{key}:backoff", title=backoff_text, glyph="🕒", glyph_dim=False, status=status,
             detail_prefix=detail_prefix, content_prefix=content_prefix,
@@ -2145,11 +2191,11 @@ class ConsoleRender:
         content_prefix: str,
         tick: int,
         cancel_pending: bool,
-        lines: list[str],
-        infos: list[LineInfo],
+        rows: _SubtreeRows,
         *,
         depth: int = 0,
     ) -> None:
+        lines, infos = rows.lines, rows.infos
         if nv.usage:
             usage_text = self._format_usage(nv.usage)
             lines.append(f"{detail_prefix}{usage_text}")
@@ -2238,7 +2284,7 @@ class ConsoleRender:
             if kind == "event":
                 event_index, event = payload
                 self._emit_intermediate_event(
-                    nv, event_index, event, detail_prefix, content_prefix, tick, lines, infos,
+                    nv, event_index, event, detail_prefix, content_prefix, tick, rows,
                 )
                 continue
 
@@ -2317,18 +2363,17 @@ class ConsoleRender:
             if kind == "child_only":
                 child = payload
                 assert isinstance(child, NodeView)
+                rows.has_repeated_nodes |= child.id in rendered_child_ids
                 rendered_child_ids.add(child.id)
-                self._build_node(
+                rows.append_subtree(self._build_node(
                     child,
                     child_prefix,
                     is_last_item,
                     tick,
                     cancel_pending,
-                    lines,
-                    infos,
                     depth=depth + 1,
                     parent_provider=nv.provider,
-                )
+                ))
                 continue
 
             if kind == "call":
@@ -2352,20 +2397,19 @@ class ConsoleRender:
                 child_view = nv.transcript_child_map.get(id(result_part))
 
             if child_view is not None:
+                rows.has_repeated_nodes |= child_view.id in rendered_child_ids
                 rendered_child_ids.add(child_view.id)
-                self._build_node(
+                rows.append_subtree(self._build_node(
                     child_view,
                     child_prefix,
                     is_last_item,
                     tick,
                     cancel_pending,
-                    lines,
-                    infos,
                     depth=depth + 1,
                     anchors=(f"fncall:{nv.id}:{tool_use_id}",),
                     invocation_args=use_part.args if use_part is not None else None,
                     parent_provider=nv.provider,
-                )
+                ))
                 continue
 
             if kind == "call":
@@ -2392,17 +2436,15 @@ class ConsoleRender:
 
         orphan_children = [child for child in visible_children if child.id not in rendered_child_ids]
         for orphan_idx, child in enumerate(orphan_children):
-            self._build_node(
+            rows.append_subtree(self._build_node(
                 child,
                 child_prefix,
                 (orphan_idx == len(orphan_children) - 1) and not has_trailing_output,
                 tick,
                 cancel_pending,
-                lines,
-                infos,
                 depth=depth + 1,
                 parent_provider=nv.provider,
-            )
+            ))
 
         if _has_output(nv) and not has_model_text:
             result_key = f"ao:{nv.id}"
