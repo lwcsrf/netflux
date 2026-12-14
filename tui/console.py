@@ -824,6 +824,13 @@ class ConsoleRender:
         self._subtree_cache: dict[str, _CachedSubtree] = {}
         self._lines: list[str] = []
         self._line_infos: list[LineInfo] = []
+        # Layout invariant: for a given NodeView snapshot, terminal width,
+        # and expansion state, row identities, ordering, and navigation
+        # metadata must remain stable across redraws. Spinners and elapsed
+        # timers may change displayed text without affecting layout.
+        #
+        # Any new feature that can change layout independently of these
+        # inputs must also set _layout_dirty = True.
         self._layout_dirty = True
         self._shortcut_flags: tuple[bool, bool, bool] | None = None
         self._token_bill: dict[Provider, TokenBill] | None = None
