@@ -1,6 +1,9 @@
 from enum import Enum
 from typing import Dict
 
+# WORKAROUND: Prevent the OpenAI SDK from seeing a partial httpx import, even if using with httpx2.
+import httpx  # noqa: F401
+
 __all__ = [
     "Provider",
     "ModelNames",

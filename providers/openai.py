@@ -10,7 +10,6 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union, 
 from overrides import override
 from typing_extensions import Final, Literal, Required, TypedDict
 
-import httpx  # noqa: F401  # Prevent the OpenAI SDK from seeing a partial httpx import, even if using with httpx2.
 import openai
 from openai._constants import MAX_RETRY_AFTER_DELAY
 from openai.types.responses import (
