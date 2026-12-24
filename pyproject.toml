@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "netflux"
-version = "0.5.1"
+version = "0.5.2"
 maintainers = [
   { name="LW Computational Science Research Foundation" },
 ]
@@ -41,7 +41,7 @@ tui = [
 ]
 
 # Provider-specific dependencies
-anthropic = ["anthropic>=2.8.0, <3.0.0"]
+anthropic = ["anthropic>=2.25.0, <3.0.0"]
 gemini = ["google-genai>=3.4.0, <4.0.0"]
 openai = ["openai>=3.68.0, <4.0.0"]
 xai = ["xai-sdk>=1.19.0, <2.0.0"]
