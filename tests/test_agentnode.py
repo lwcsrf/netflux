@@ -277,7 +277,7 @@ class TestAgentProviderToolSelection(unittest.TestCase):
                     # the shared resolver choosing the wrong provider.
                     behavior = "inherit" if child.parent is root else "use default"
                     self.assertTrue(description.endswith(
-                        f"Omit or null: will {behavior} {child.provider.value}."
+                        f"Omit or null: will {behavior} `{child.provider.value.lower()}`."
                     ))
         self.assertIs(root.children[-1].provider, Provider.Anthropic)
 
@@ -307,9 +307,10 @@ class TestAgentProviderToolSelection(unittest.TestCase):
                 patch.object(_FakeAgentNode, "start"):
             node = runtime.invoke(None, root_fn, {})
         spec = node.provider_arg_spec(leaf)
-        self.assertEqual(spec.enum, {"Gemini"})
+        self.assertEqual(spec.enum, {"gemini"})
+        self.assertEqual(spec.resolve_value("GeMiNi"), "gemini")
         self.assertTrue(spec.desc.endswith(
-            "Omit or null: will use default Gemini."
+            "Omit or null: will use default `gemini`."
         ))
 
         with patch.object(node.ctx, "invoke") as invoke:
@@ -350,8 +351,8 @@ class TestAgentProviderToolSelection(unittest.TestCase):
         node = _FakeAgentNode(RunContext(runtime, None), 1, root_fn, {}, client_factory=object)
         # Test the shared argument contract consumed by every adapter, including recursion.
         for fn, declared, choices in (
-            (leaf, task_args, {"Anthropic"}),
-            (root_fn, [], {p.value for p in Provider}),
+            (leaf, task_args, {"anthropic"}),
+            (root_fn, [], {p.value.lower() for p in Provider}),
             (code, code_args, None),
             (plain, [], None),
         ):
@@ -363,8 +364,10 @@ class TestAgentProviderToolSelection(unittest.TestCase):
                     self.assertEqual((control.name, control.argtype, control.optional), ("provider", str, True))
                     self.assertEqual(control.enum, choices)
                     self.assertEqual(control.desc, node.provider_arg_spec(fn).desc)
+                    for choice in choices:
+                        self.assertIn(f"`{choice}` (", control.desc)
                     # An allowed caller provider is inherited even when it equals the default.
-                    self.assertTrue(control.desc.endswith("Omit or null: will inherit Anthropic."))
+                    self.assertTrue(control.desc.endswith("Omit or null: will inherit `anthropic`."))
                 self.assertEqual(args, declared)
                 self.assertEqual(fn.args, declared)
 
