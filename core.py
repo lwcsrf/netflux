@@ -1046,9 +1046,15 @@ class AgentNode(Node):
             return warning
         return f"{self.agent_fn.system_prompt}\n\n{warning}"
 
+    @staticmethod
+    def _tool_providers(fn: AgentFunction) -> dict[str, Provider]:
+        return {p.value.lower(): p for p in fn.allow_models}
+
     def provider_arg_spec(self, fn: AgentFunction) -> FunctionArg:
         """Provider control argument for this callee, including its actual omitted-value behavior."""
-        provider_choices = ", ".join(f"{p.value} ({ModelNames[p]})" for p in fn.allow_models)
+        providers = self._tool_providers(fn)
+        names = {p: name for name, p in providers.items()}
+        provider_choices = ", ".join(f"`{names[p]}` ({ModelNames[p]})" for p in fn.allow_models)
         model = self.resolve_unspecified_provider(fn)
         behavior = "inherit" if model == self.heritable_model else "use default"
         # Inherit only an allowed model; otherwise use fn.default_model,
@@ -1058,9 +1064,9 @@ class AgentNode(Node):
             name="provider",
             argtype=str,
             desc=(f"Model provider to use for the agentic function call. Options: {provider_choices}. "
-                  f"Omit or null: will {behavior} {model.value}."),
+                  f"Omit or null: will {behavior} `{names[model]}`."),
             optional=True,
-            enum={p.value for p in fn.allow_models},
+            enum=set(providers),
         )
 
     def func_args(self, fn: Function) -> List[FunctionArg]:
@@ -1089,7 +1095,7 @@ class AgentNode(Node):
         provider: Provider | None = None
         if isinstance(fn, AgentFunction):
             prov = self.provider_arg_spec(fn).resolve_value(args.pop("provider", None))
-            provider = Provider(prov) if prov is not None else None
+            provider = self._tool_providers(fn)[prov] if prov is not None else None
         return self.ctx.invoke(fn, args, provider=provider, tool_use_id=tool_use_id)
 
     @staticmethod
